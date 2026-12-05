@@ -1,0 +1,12 @@
+name = "ovo-location-search"
+main = "worker.mjs"
+compatibility_date = "2026-12-05"
+workers_dev = true
+
+[observability]
+enabled = false
+
+[[ratelimits]]
+name = "LOCATION_RATE_LIMIT"
+namespace_id = "184910"
+simple = { limit = 24, period = 60 }
