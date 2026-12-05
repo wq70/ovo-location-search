@@ -25,14 +25,14 @@ async function readInput(request) {
     } catch (_) { return null; }
 }
 
-export async function handleLocationRequest(request, env = {}, fetchUpstream = fetch) {
+export async function handleLocationRequest(request, options = {}, fetchUpstream = fetch) {
     const { pathname } = new URL(request.url);
     const origin = request.headers.get('Origin');
-    const allowed = (env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean);
+    const { allowedOrigins = [], allowRequest = () => true } = options;
     const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' };
     const json = (data, status = 200) => Response.json(data, { status, headers });
-    if (origin && allowed.length && !allowed.includes(origin)) return json({ error: 'Origin not allowed' }, 403);
-    headers['Access-Control-Allow-Origin'] = allowed.length && origin ? origin : '*';
+    if (origin && allowedOrigins.length && !allowedOrigins.includes(origin)) return json({ error: 'Origin not allowed' }, 403);
+    headers['Access-Control-Allow-Origin'] = allowedOrigins.length && origin ? origin : '*';
     if (pathname === '/health' && request.method === 'GET') return json({ status: 'ok' });
     if (pathname !== '/v1/query') return json({ error: 'Not found' }, 404);
     if (request.method === 'OPTIONS') {
@@ -40,6 +40,7 @@ export async function handleLocationRequest(request, env = {}, fetchUpstream = f
             'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600' } });
     }
     if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    if (!allowRequest()) return json({ error: 'Too many queries' }, 429);
     const input = await readInput(request);
     if (!input || !Object.hasOwn(sources, input.operation) || !input.params || typeof input.params !== 'object' || Array.isArray(input.params)) return json({ error: 'Invalid query' }, 400);
     const [address, keyField, fields] = sources[input.operation];
@@ -51,20 +52,13 @@ export async function handleLocationRequest(request, env = {}, fetchUpstream = f
     const auth = request.headers.get('Authorization');
     const key = /^Bearer ([\x21-\x7e]{1,256})$/.exec(auth || '')?.[1];
     if (keyField ? !key : Boolean(auth)) return json({ error: keyField ? 'Provider key required' : 'Public queries use no key' }, 400);
-    if (env.LOCATION_RATE_LIMIT) {
-        const ip = request.headers.get('CF-Connecting-IP') || 'local';
-        const { success } = await env.LOCATION_RATE_LIMIT.limit({ key: ip });
-        if (!success) return json({ error: 'Too many queries' }, 429);
-    }
     const url = new URL(address);
     url.search = new URLSearchParams(supplied);
     if (keyField) url.searchParams.set(keyField, key);
     try {
         const upstream = await fetchUpstream(url, { headers: { Accept: 'application/json' },
-            redirect: 'error', signal: AbortSignal.timeout(4100) });
+            redirect: 'error', signal: AbortSignal.any([request.signal, AbortSignal.timeout(4100)]) });
         if (!upstream.ok) return json({ error: 'Provider unavailable' }, upstream.status === 429 ? 429 : 502);
         return new Response(upstream.body, { headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' } });
     } catch (_) { return json({ error: 'Provider unavailable' }, 502); }
 }
-
-export default { fetch: (request, env) => handleLocationRequest(request, env) };

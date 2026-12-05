@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { handleLocationRequest } from './worker.mjs';
+import { handleLocationRequest } from './query.mjs';
+import { createLocationServer } from './server.mjs';
 
 const endpoint = 'https://ovo-location.example/v1/query';
 const origin = 'https://ovo.example';
@@ -13,7 +14,7 @@ const request = (operation, fields = params, key, site = origin) => new Request(
 
 test('public Photon query forwards only the validated query', async () => {
     let destination;
-    const reply = await handleLocationRequest(request('photon'), { ALLOWED_ORIGINS: origin }, async url => {
+    const reply = await handleLocationRequest(request('photon'), { allowedOrigins: [origin] }, async url => {
         destination = url;
         return Response.json({ features: [] });
     });
@@ -39,6 +40,22 @@ test('requests outside the interface never reach a provider', async () => {
     const fetcher = () => assert.fail('Unexpected upstream request');
     assert.equal((await handleLocationRequest(request('photon', { ...params, callback: 'unexpected' }), {}, fetcher)).status, 400);
     assert.equal((await handleLocationRequest(request('https://example.com'), {}, fetcher)).status, 400);
-    assert.equal((await handleLocationRequest(request('photon', params, null, 'https://other.example'), { ALLOWED_ORIGINS: origin }, fetcher)).status, 403);
-    assert.equal((await handleLocationRequest(request('photon'), { LOCATION_RATE_LIMIT: { limit: async () => ({ success: false }) } }, fetcher)).status, 429);
+    assert.equal((await handleLocationRequest(request('photon', params, null, 'https://other.example'), { allowedOrigins: [origin] }, fetcher)).status, 403);
+    assert.equal((await handleLocationRequest(request('photon'), { allowRequest: () => false }, fetcher)).status, 429);
+});
+
+test('standalone server accepts a browser health check, preflight, and query', async () => {
+    const server = createLocationServer({ allowedOrigins: [origin], fetchUpstream: async url => Response.json({ term: url.searchParams.get('q') }) });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const address = `http://127.0.0.1:${server.address().port}`;
+        assert.deepEqual(await (await fetch(address + '/health')).json(), { status: 'ok' });
+        const preflight = await fetch(address + '/v1/query', { method: 'OPTIONS', headers: { Origin: origin } });
+        assert.equal(preflight.status, 204);
+        const reply = await fetch(address + '/v1/query', { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ operation: 'photon', params }) });
+        assert.equal(reply.status, 200);
+        assert.equal(reply.headers.get('access-control-allow-origin'), origin);
+        assert.deepEqual(await reply.json(), { term: params.q });
+    } finally { await new Promise(resolve => server.close(resolve)); }
 });
